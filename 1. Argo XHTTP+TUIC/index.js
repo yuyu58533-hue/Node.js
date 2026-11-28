@@ -7,6 +7,8 @@
 
 const TUIC_PORT = process.env.TUIC_PORT || "";                                        // TUIC 直连端口（留空=不部署）
 
+const HY2_PORT = process.env.HY2_PORT || "";                                         // Hysteria2 直连端口（留空=不部署，需单独一个 UDP 端口）
+
 const ARGO_PORT = process.env.ARGO_PORT || "8001";                                    // 固定隧道回源端口（与服务URL端口一致 http://127.0.0.1:8001）
 
 const ARGO_DOMAIN = process.env.ARGO_DOMAIN || "";                                    // 固定隧道域名（必须与 PORT/AUTH 同时具备才部署）
@@ -174,8 +176,8 @@ const certPath = path.join(FILE_PATH, "cert.pem");
 const keyPath = path.join(FILE_PATH, "private.key");
 
 const isArm = ["arm", "arm64", "aarch64"].includes(os.arch());
-const XRAY_VER = "25.1.30";
-const SINGBOX_VER = "1.11.4";
+const XRAY_VER = "26.11.9";
+const SINGBOX_VER = "1.14.4";
 
 const singboxUrl = `https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/sing-box-${SINGBOX_VER}-linux-${isArm ? "arm64" : "amd64"}.tar.gz`;
 const xrayZipUrl = `https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VER}/Xray-linux-${isArm ? "arm64-v8a" : "64"}.zip`;
@@ -377,7 +379,9 @@ async function main() {
   const authTrim = ARGO_AUTH.trim();
   const portTrim = String(ARGO_PORT).trim();
 
-  const enableDirect = Boolean(DIRECT_PORT && String(DIRECT_PORT).trim() !== "" && String(DIRECT_PORT).trim() !== "0");
+  const enableTuic = Boolean(DIRECT_PORT && String(DIRECT_PORT).trim() !== "" && String(DIRECT_PORT).trim() !== "0");
+  const enableHy2 = Boolean(HY2_PORT && String(HY2_PORT).trim() !== "" && String(HY2_PORT).trim() !== "0");
+  const enableDirect = enableTuic || enableHy2;
 
   const enableArgoFixed = Boolean(
     portTrim !== "" && portTrim !== "0" &&
@@ -386,18 +390,53 @@ async function main() {
   );
 
   if (!enableDirect && !enableArgoFixed) {
-    log("[退出] 缺失变量 (TUIC_PORT) + Argo 固定隧道 (PORT/DOMAIN/AUTH)。放弃所有部署。");
+    log("[退出] 缺失变量 (TUIC_PORT / HY2_PORT) + Argo 固定隧道 (PORT/DOMAIN/AUTH)。放弃所有部署。");
     process.exit(0);
   }
 
   try { execSync("pkill -9 -f sing-box || pkill -9 -f xray || pkill -9 -f cloudflared", { stdio: "ignore" }); } catch (e) {}
 
-  if (enableDirect) { try { execSync(`fuser -k -9 ${DIRECT_PORT}/udp`, { stdio: "ignore" }); } catch (e) {} }
+  if (enableTuic) { try { execSync(`fuser -k -9 ${DIRECT_PORT}/udp`, { stdio: "ignore" }); } catch (e) {} }
+  if (enableHy2) { try { execSync(`fuser -k -9 ${HY2_PORT}/udp`, { stdio: "ignore" }); } catch (e) {} }
 
   let globalLinks = [];
 
   if (enableDirect) {
     generateCertificates(keyPath, certPath);
+
+    const singboxInbounds = [];
+    if (enableTuic) {
+      singboxInbounds.push({
+        type: "tuic",
+        tag: "tuic-in",
+        listen: "::",
+        listen_port: parseInt(DIRECT_PORT),
+        users: [{ uuid: UUID, password: TUIC_PASSWORD }],
+        congestion_control: "bbr",
+        tls: {
+          enabled: true,
+          alpn: ["h3"],
+          certificate_path: certPath,
+          key_path: keyPath
+        }
+      });
+    }
+    if (enableHy2) {
+      singboxInbounds.push({
+        type: "hysteria2",
+        tag: "hy2-in",
+        listen: "::",
+        listen_port: parseInt(HY2_PORT),
+        users: [{ password: UUID }],
+        masquerade: "https://bing.com",
+        tls: {
+          enabled: true,
+          alpn: ["h3"],
+          certificate_path: certPath,
+          key_path: keyPath
+        }
+      });
+    }
 
     const singboxConfig = {
       log: { level: "panic" },
@@ -413,22 +452,7 @@ async function main() {
         independent_cache: true,
         cache_capacity: 4096
       },
-      inbounds: [
-        {
-          type: "tuic",
-          tag: "tuic-in",
-          listen: "::",
-          listen_port: parseInt(DIRECT_PORT),
-          users: [{ uuid: UUID, password: TUIC_PASSWORD }],
-          congestion_control: "bbr",
-          tls: {
-            enabled: true,
-            alpn: ["h3"],
-            certificate_path: certPath,
-            key_path: keyPath
-          }
-        }
-      ],
+      inbounds: singboxInbounds,
       outbounds: [{ type: "direct", tag: "direct", udp_fragment: true }],
       route: {
         auto_detect_interface: true,
@@ -437,14 +461,20 @@ async function main() {
     };
 
     fs.writeFileSync(singboxConfigPath, JSON.stringify(singboxConfig, null, 2));
-    log(`[初始化] 已加载 Sing-box TUIC 直连入站，监听端口: ${DIRECT_PORT}`);
+    log(`[初始化] 已加载 Sing-box 直连入站，TUIC: ${enableTuic ? DIRECT_PORT : "未部署"}，HY2: ${enableHy2 ? HY2_PORT : "未部署"}`);
     await startSingBox();
 
     const publicIp = await getPublicIP();
-    const directTuic = `tuic://${UUID}:${TUIC_PASSWORD}@${publicIp}:${DIRECT_PORT}?sni=www.bing.com&alpn=h3&congestion_control=bbr&allowInsecure=1#TUIC_easyshare`;
-    globalLinks.push(directTuic);
+    if (enableTuic) {
+      const directTuic = `tuic://${UUID}:${TUIC_PASSWORD}@${publicIp}:${DIRECT_PORT}?sni=www.bing.com&alpn=h3&congestion_control=bbr&allowInsecure=1#TUIC_easyshare`;
+      globalLinks.push(directTuic);
+    }
+    if (enableHy2) {
+      const directHy2 = `hysteria2://${UUID}@${publicIp}:${HY2_PORT}?sni=www.bing.com&insecure=1#HY2_easyshare`;
+      globalLinks.push(directHy2);
+    }
   } else {
-    log("[初始化] 缺失变量 TUIC_PORT，已放弃部署 TUIC 直连。");
+    log("[初始化] 缺失变量 TUIC_PORT / HY2_PORT，已放弃部署 TUIC / HY2 直连。");
   }
 
   if (enableArgoFixed) {
