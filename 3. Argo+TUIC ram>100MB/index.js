@@ -24,6 +24,8 @@ const CFIP = process.env.CFIP || "www.visa.co.jp";                              
 // ============================ 变量设置完成 ===============================
 
 const CFPORT = process.env.CFPORT || 443;
+const HTTP_PORT = parseInt(process.env.SERVER_PORT || process.env.PORT || "3000", 10); // Layero 等 PaaS 探活用的 HTTP 端口，监听 0.0.0.0；HY2/TUIC 端口不要和它重合
+let httpSubContent = ""; // /sub 返回的纯 Base64 订阅内容
 const FILE_PATH = process.env.FILE_PATH || ".tmp";
 const URL_FILE_PATH = process.env.URL_FILE_PATH || "sub.txt";
 
@@ -363,6 +365,7 @@ async function main() {
     if (!rawLinksText) return;
     
     const base64Sub = Buffer.from(rawLinksText).toString("base64");
+    httpSubContent = base64Sub;
     const consoleFormatted = `====================== Base64 链接 ==========================\n${base64Sub}\n==============================================================`;
 
     if (!hasPrintedConsole || forceConsole) {
@@ -427,5 +430,29 @@ async function main() {
   process.on("SIGTERM", cleanup);
   process.stdin.resume();
 }
+
+// 最小 HTTP 服务：供 PaaS 探活（GET / 返回 200）和订阅（GET /sub 返回纯 Base64），与 sing-box/Argo 无关，监听失败只记日志不退出
+const httpServer = http.createServer((req, res) => {
+  const urlPath = (req.url || "/").split("?")[0];
+  if (urlPath === "/sub") {
+    if (httpSubContent) {
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(httpSubContent);
+    } else {
+      res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Subscription not ready yet");
+    }
+    return;
+  }
+  if (urlPath === "/") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end("<html><body>Argo+TUIC+HY2 is running. <a href=\"/sub\">/sub</a></body></html>");
+    return;
+  }
+  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("Not Found");
+});
+httpServer.on("error", (e) => log(`[HTTP] listen ${HTTP_PORT} failed: ${e.message}`));
+httpServer.listen(HTTP_PORT, "0.0.0.0", () => log(`[HTTP] listening on 0.0.0.0:${HTTP_PORT}`));
 
 main().catch((err) => { log(`[错误] ${err.message}`); process.exit(1); });

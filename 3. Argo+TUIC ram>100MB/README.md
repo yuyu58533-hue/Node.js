@@ -4,6 +4,7 @@
 
 * **Argo隧道**：TCP/UDP双模切换、连接数可调；Cloudflare CDN边缘节点可见。
 * **Hysteria2 直连（可选）**：`HY2_PORT` 留空不部署，填端口即在同一 sing-box 进程里加 hy2 入站，复用 TUIC 证书、密码为 UUID，无需新二进制；需单独一个 UDP 端口。
+* **PaaS 探活**：`package.json` 有 `build: node --check index.js`（无 dist 产物）；index.js 另开最小 HTTP 服务监听 `0.0.0.0:$PORT`（默认 3000，`SERVER_PORT`/`PORT`），`GET /` 返回 200，`GET /sub` 返回纯 Base64 订阅；HY2/TUIC 端口不要和 HTTP 端口重合，Layero 等只暴露 HTTP 的平台上 HY2 留空、只走 Argo 临时隧道。
 * **自适应**：自动识别容器内存，匹配最佳部署方案。
 * **安全性**：自动生成 UUID/32位密码，重启复用。
 * **优化**：6级自适应匹配 + 主动内存回收机制。
