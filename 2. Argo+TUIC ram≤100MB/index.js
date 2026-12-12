@@ -6,6 +6,8 @@
 
 const TUIC_PORT = process.env.TUIC_PORT || "";                                 // TUIC 端口（留空=不部署）
 
+const HY2_PORT = process.env.HY2_PORT || "";                                  // Hysteria2 端口（留空=不部署，需单独一个 UDP 端口）
+
 const ARGO_PORT = process.env.ARGO_PORT || "8001";                             // Argo回源端口填入8001 （留空=不部署）
 
 const ARGO_PROTOCOL = process.env.ARGO_PROTOCOL || "quic";                     // http2或quic（http2=稳定+低占用；quic=响应快+占用略高）
@@ -128,10 +130,19 @@ const webPath = path.join(FILE_PATH, "web");
 const botPath = path.join(FILE_PATH, "bot");
 const configPath = path.join(FILE_PATH, "config.json");
 const certPath = path.join(FILE_PATH, "cert.pem");
+
+// 自签证书指纹 pinSHA256: 证书 DER 的 SHA-256 小写 hex64, 新版客户端认 pin
+function getCertPinSHA256(certFilePath) {
+  try {
+    const cert = new crypto.X509Certificate(fs.readFileSync(certFilePath, "utf-8"));
+    const pin = (cert.fingerprint256 || "").replace(/:/g, "").toLowerCase();
+    return /^[0-9a-f]{64}$/.test(pin) ? pin : "";
+  } catch (e) { return ""; }
+}
 const keyPath = path.join(FILE_PATH, "private.key");
 
 const isArm = ["arm", "arm64", "aarch64"].includes(os.arch());
-const SINGBOX_VER = "1.11.4";
+const SINGBOX_VER = "1.14.4";
 const singboxTarUrl = `https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/sing-box-${SINGBOX_VER}-linux-${isArm ? "arm64" : "amd64"}.tar.gz`;
 const cloudflaredUrl = `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${isArm ? "arm64" : "amd64"}`;
 
@@ -263,15 +274,17 @@ async function startCloudflared(argoArgs, isFixedTunnel, setArgoLink, updateSubF
 async function main() {
   const enableArgo = Boolean(ARGO_PORT && String(ARGO_PORT).trim() !== "" && String(ARGO_PORT).trim() !== "0");
   const enableTuic = Boolean(TUIC_PORT && String(TUIC_PORT).trim() !== "" && String(TUIC_PORT).trim() !== "0");
+  const enableHy2 = Boolean(HY2_PORT && String(HY2_PORT).trim() !== "" && String(HY2_PORT).trim() !== "0");
 
-  if (!enableArgo && !enableTuic) {
-    log("[退出] 未配置 ARGO_PORT 或 TUIC_PORT");
+  if (!enableArgo && !enableTuic && !enableHy2) {
+    log("[退出] 未配置 ARGO_PORT 或 TUIC_PORT 或 HY2_PORT");
     process.exit(0);
   }
 
   try { execSync("pkill -9 -f sing-box || pkill -9 -f cloudflared", { stdio: "ignore" }); } catch (e) {}
 
   if (enableTuic) { try { execSync(`fuser -k -9 ${TUIC_PORT}/udp`, { stdio: "ignore" }); } catch (e) {} }
+  if (enableHy2) { try { execSync(`fuser -k -9 ${HY2_PORT}/udp`, { stdio: "ignore" }); } catch (e) {} }
 
   const inbounds = [];
   if (enableArgo) {
@@ -280,11 +293,20 @@ async function main() {
       users: [{ uuid: UUID }], transport: { type: "ws", path: WS_PATH }
     });
   }
-  if (enableTuic) {
+  if (enableTuic || enableHy2) {
     generateCertificates(keyPath, certPath);
+  }
+  if (enableTuic) {
     inbounds.push({
       type: "tuic", tag: "tuic-in", listen: "::", listen_port: parseInt(TUIC_PORT),
       users: [{ uuid: UUID, password: TUIC_PASSWORD }], congestion_control: "bbr",
+      tls: { enabled: true, alpn: ["h3"], certificate_path: certPath, key_path: keyPath }
+    });
+  }
+  if (enableHy2) {
+    inbounds.push({
+      type: "hysteria2", tag: "hy2-in", listen: "::", listen_port: parseInt(HY2_PORT),
+      users: [{ password: UUID }], masquerade: "https://bing.com",
       tls: { enabled: true, alpn: ["h3"], certificate_path: certPath, key_path: keyPath }
     });
   }
@@ -315,13 +337,14 @@ async function main() {
 
   let argoNodeLink = "";
   let tuicNodeLink = "";
+  let hy2NodeLink = "";
   const domainTrim = ARGO_DOMAIN.trim();
   const authTrim = ARGO_AUTH.trim();
   const isFixedTunnel = domainTrim.length > 0 && authTrim.length > 30;
 
   let hasPrintedConsole = false;
   const updateSubFile = (forceConsole = false) => {
-    const rawLinksText = [argoNodeLink, tuicNodeLink].filter(Boolean).join("\r\n");
+    const rawLinksText = [argoNodeLink, tuicNodeLink, hy2NodeLink].filter(Boolean).join("\r\n");
     if (!rawLinksText) return;
     
     const base64Sub = Buffer.from(rawLinksText).toString("base64");
@@ -338,9 +361,14 @@ async function main() {
     } catch (e) {}
   };
 
-  if (enableTuic) {
+  if (enableTuic || enableHy2) {
     const publicIp = await getPublicIP();
-    tuicNodeLink = `tuic://${UUID}:${TUIC_PASSWORD}@${publicIp}:${TUIC_PORT}?sni=www.bing.com&alpn=h3&congestion_control=bbr&allowInsecure=1#TUIC_Easyshare`;
+    if (enableTuic) {
+      tuicNodeLink = `tuic://${UUID}:${TUIC_PASSWORD}@${publicIp}:${TUIC_PORT}?sni=www.bing.com&alpn=h3&congestion_control=bbr&allowInsecure=1#TUIC_Easyshare`;
+    }
+    if (enableHy2) {
+      hy2NodeLink = `hysteria2://${UUID}@${publicIp}:${HY2_PORT}/?sni=www.bing.com&insecure=1&alpn=h3${getCertPinSHA256(certPath) ? `&pinSHA256=${getCertPinSHA256(certPath)}` : ""}#HY2_Easyshare`;
+    }
   }
 
   if (enableArgo) {

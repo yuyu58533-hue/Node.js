@@ -3,6 +3,7 @@
 ### ✨ 核心特性
 
 * **Argo隧道**：TCP/UDP双模切换、连接数可调；Cloudflare CDN边缘节点可见。
+* **Hysteria2 直连（可选）**：`HY2_PORT` 留空不部署，填端口即在同一 sing-box 进程里加 hy2 入站，复用 TUIC 证书、密码为 UUID，无需新二进制；需单独一个 UDP 端口。
 * **极限精简优化**：适配 64MB 内存环境（如 FreeCloudPanel），同时适用内存100MB。
 * **安全性**：自动生成 UUID/32位密码，重启复用。
 * **存储空间清理**：部署完成后，自动清理磁盘空间，避免64MB存储溢出。
@@ -13,7 +14,7 @@
 ### 1. 临时隧道+TUIC部署流程
 
 1. 将 `start.sh`、`index.js` 和 `package.json` 上传至面板服务器根目录。
-2. 填入TUIC端口号、Argo端口号8001。
+2. 填入TUIC端口号、Argo端口号8001；如需 Hysteria2，再填入一个不同的 `HY2_PORT`（留空不部署）。
 3. 临时隧道协议切换http2/quic，连接数默认1。
 4. 开机。
 
